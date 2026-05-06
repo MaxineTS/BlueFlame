@@ -1,0 +1,678 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Blue Flame</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; width: 100vw; height: 100vh; }
+
+  .container { position: relative; width: 100%; height: 100%; overflow: hidden; }
+
+  /* Video displayed directly — no canvas drawing, no zoom issues */
+  #webcam {
+    position: absolute; width: 100%; height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1); /* mirror */
+  }
+
+  /* Landmark canvas — CSS mirrored to match video */
+  #landmarkCanvas {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    transform: scaleX(-1);
+    pointer-events: none; z-index: 2;
+  }
+
+  /* Three.js fire overlay */
+  #three-canvas {
+    position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    pointer-events: none; z-index: 5;
+  }
+
+  #loading {
+    position: fixed; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; background: #000;
+    color: #CEEBFD; font-family: 'SimHei', 'Heiti SC', 'Microsoft YaHei', sans-serif; z-index: 100;
+    transition: opacity 1s;
+  }
+  #loading.hidden { opacity: 0; pointer-events: none; }
+  #loading h1 { font-size: 2.2rem; margin-bottom: 1rem; letter-spacing: 0.4em; }
+  #loading p { font-size: 0.95rem; opacity: 0.5; }
+  .spinner {
+    width: 40px; height: 40px; border: 3px solid #0B62B6;
+    border-top-color: #9AE1FF; border-radius: 50%;
+    animation: spin 1s linear infinite; margin-bottom: 1.5rem;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  #status {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    color: #72CAFE; font-family: monospace; font-size: 14px;
+    z-index: 50; opacity: 0.7; pointer-events: none;
+    text-shadow: 0 0 8px rgba(114,202,254,0.5);
+  }
+</style>
+</head>
+<body>
+
+<div id="loading">
+  <div class="spinner"></div>
+  <h1>BLUE FLAME</h1>
+  <p>Starting camera and hand tracking…</p>
+</div>
+
+<div class="container">
+  <video id="webcam" autoplay playsinline></video>
+  <canvas id="landmarkCanvas"></canvas>
+  <div id="three-canvas"></div>
+</div>
+<div id="status"></div>
+
+<script type="importmap">
+{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.164.1/build/three.module.js" } }
+</script>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js" crossorigin="anonymous"></script>
+
+<script type="module">
+import * as THREE from 'three';
+
+// ============================================================
+//  乾蓝冰炎 v6 — Clean architecture + particle effects
+// ============================================================
+
+const videoEl      = document.getElementById('webcam');
+const lmCanvas     = document.getElementById('landmarkCanvas');
+const lmCtx        = lmCanvas.getContext('2d');
+const threeDiv     = document.getElementById('three-canvas');
+const loadingEl    = document.getElementById('loading');
+const statusEl     = document.getElementById('status');
+
+let W = window.innerWidth, H = window.innerHeight;
+
+function updateSize() {
+  W = window.innerWidth; H = window.innerHeight;
+  lmCanvas.width = W; lmCanvas.height = H;
+  renderer.setSize(W, H);
+  threeCamera.aspect = W / H;
+  threeCamera.updateProjectionMatrix();
+  updateVisibleSize();
+}
+lmCanvas.width = W; lmCanvas.height = H;
+
+// ============================================================
+//  Constants
+// ============================================================
+const FINGERTIPS = [4, 8, 12, 16, 20];
+const THUMB_TIP = 4, MIDDLE_TIP = 12, PALM_CENTER = 9, WRIST = 0;
+
+const HAND_CONNECTIONS = [
+  [0,1],[1,2],[2,3],[3,4],
+  [5,6],[6,7],[7,8],
+  [9,10],[10,11],[11,12],
+  [13,14],[14,15],[15,16],
+  [17,18],[18,19],[19,20],
+  [0,5],[5,9],[9,13],[13,17],[0,17]
+];
+
+// ============================================================
+//  Hand State
+// ============================================================
+let rawLandmarks = null;
+let palmScreenX = 0, palmScreenY = 0; // in screen px (already mirrored)
+let handOpenness = 0;
+let palmRadiusPx = 100;
+let handDetected = false;
+
+// Simple: fingertip spread controls flame. No snap, no state machine.
+
+// Smoothed values
+let smoothIntensity = 0, smoothX = 0, smoothY = 0, smoothScale = 0.5;
+let lastTime = 0;
+
+// ============================================================
+//  MediaPipe Hands
+// ============================================================
+const hands = new Hands({
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`
+});
+hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.7, minTrackingConfidence: 0.6 });
+
+hands.onResults((results) => {
+  // Clear landmark canvas
+  lmCtx.clearRect(0, 0, W, H);
+
+  if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+    const lm = results.multiHandLandmarks[0];
+    rawLandmarks = lm;
+    handDetected = true;
+
+    // Palm center (screen coords — NOT mirrored here because canvas is CSS-mirrored)
+    const palm = lm[PALM_CENTER], wrist = lm[WRIST];
+    const pcx = (palm.x + wrist.x) / 2;
+    const pcy = (palm.y + wrist.y) / 2;
+
+    // For Three.js positioning: mirror X
+    palmScreenX = (1 - pcx) * W;
+    palmScreenY = pcy * H;
+
+    // Openness + palm radius
+    let totalDist = 0, totalRadPx = 0;
+    FINGERTIPS.forEach(idx => {
+      const tip = lm[idx];
+      const dx = tip.x - wrist.x, dy = tip.y - wrist.y;
+      totalDist += Math.sqrt(dx*dx + dy*dy);
+      const sx = (1-tip.x)*W - palmScreenX, sy = tip.y*H - palmScreenY;
+      totalRadPx += Math.sqrt(sx*sx + sy*sy);
+    });
+    handOpenness = Math.max(0, Math.min(1, (totalDist/FINGERTIPS.length - 0.08) / 0.22));
+    palmRadiusPx = totalRadPx / FINGERTIPS.length;
+
+    // Draw landmarks (on non-mirrored canvas — CSS handles mirror)
+    drawLandmarks(lm);
+
+  } else {
+    rawLandmarks = null;
+    handDetected = false;
+    handOpenness = 0;
+  }
+});
+
+// ============================================================
+//  Draw Landmarks
+// ============================================================
+function drawLandmarks(lm) {
+  const isHighlight = false;
+  const pts = lm.map(p => ({ x: p.x * W, y: p.y * H }));
+
+  lmCtx.strokeStyle = isHighlight ? 'rgba(161,231,255,0.8)' : 'rgba(114,202,254,0.4)';
+  lmCtx.lineWidth = isHighlight ? 3 : 2;
+  HAND_CONNECTIONS.forEach(([a,b]) => {
+    lmCtx.beginPath();
+    lmCtx.moveTo(pts[a].x, pts[a].y);
+    lmCtx.lineTo(pts[b].x, pts[b].y);
+    lmCtx.stroke();
+  });
+
+  pts.forEach((pt, i) => {
+    const isTip = FINGERTIPS.includes(i);
+    const r = isTip ? 5 : 3;
+    lmCtx.beginPath();
+    lmCtx.arc(pt.x, pt.y, r, 0, Math.PI*2);
+    lmCtx.fillStyle = isHighlight ? 'rgba(161,231,255,0.95)' : (isTip ? 'rgba(114,202,254,0.7)' : 'rgba(13,104,193,0.6)');
+    lmCtx.fill();
+    if (isTip || i === 0) {
+      lmCtx.beginPath(); lmCtx.arc(pt.x, pt.y, r+3, 0, Math.PI*2);
+      lmCtx.strokeStyle = isHighlight ? 'rgba(161,231,255,0.5)' : 'rgba(114,202,254,0.3)';
+      lmCtx.lineWidth = 1; lmCtx.stroke();
+    }
+  });
+}
+
+// ============================================================
+//  Camera
+// ============================================================
+const mediaCam = new Camera(videoEl, {
+  onFrame: async () => { await hands.send({ image: videoEl }); },
+  width: 1280, height: 720
+});
+mediaCam.start().then(() => {
+  setTimeout(() => loadingEl.classList.add('hidden'), 800);
+  setTimeout(() => { statusEl.textContent = 'Open your palm to ignite the fire'; }, 2000);
+  setTimeout(() => { statusEl.textContent = ''; }, 8000);
+});
+
+// ============================================================
+//  Fire Texture
+// ============================================================
+// ========== 🔥 火焰形状纹理 FIRE SHAPE TEXTURE ==========
+// 这个函数生成一张 144x144 灰度图，控制火焰的整体轮廓
+// u = 水平距离(0=中心, 1=边缘), v = 高度(0=底部, 1=顶部)
+function generateFireTexture(size = 144) {
+  const c = document.createElement('canvas');
+  c.width = size; c.height = size;
+  const cx = c.getContext('2d');
+  const img = cx.createImageData(size, size);
+  const d = img.data;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = x/size, v = 1.0 - y/size;
+
+      // radialFade: 从中心到边缘的衰减 (指数越小→边缘越柔和, 越大→边缘越硬)
+      const radialFade = 1.0 - Math.pow(u, 0.2);
+
+      // heightFade: 从顶部到底部的亮度分布 (指数越小→顶部越亮, 越大→底部越亮)
+      const heightFade = Math.pow(1.0-v, 0.6);
+
+      // taper: 火焰收窄/锥形 (0.7控制收窄速度, 1.0控制收窄锐度)
+      // 让火焰顶部尖、底部宽，像真实火焰的形状
+      const taper = 1.0 - Math.pow(u / Math.max(0.01, 1.0-v*0.7), 1.0);
+
+      // ⭐ bottomFade: 底部圆滑过渡 (v*4.0 → 底部 25% 区域从0渐变到1)
+      // 改大这个数字(如6.0)→底部过渡更短更锐利
+      // 改小这个数字(如2.0)→底部过渡更长更圆润柔和
+      const bottomFade = Math.min(1.0, v * 2.0);
+
+      // 所有因子相乘得到最终密度
+      let b = Math.max(0, radialFade * heightFade * Math.max(0, taper) * bottomFade);
+      b = Math.pow(b, 0.6);  // 0.8=整体对比度 (改小→更柔和, 改大→更锐利)
+      const val = Math.min(255, Math.floor(b * 255));
+      const idx = (y*size+x)*4;
+      d[idx]=val; d[idx+1]=val; d[idx+2]=val; d[idx+3]=255;
+    }
+  }
+  cx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(c);
+  tex.magFilter = THREE.LinearFilter; tex.minFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping; tex.wrapT = THREE.ClampToEdgeWrapping;
+  return tex;
+}
+// ========== 🔥 形状纹理结束 ==========
+
+// ============================================================
+//  Ice Fire Shader
+// ============================================================
+const IceFireShader = {
+  vertexShader: `
+    varying vec3 vWorldPos;
+    void main() {
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      vWorldPos = (modelMatrix * vec4(position, 1.0)).xyz;
+    }
+  `,
+  fragmentShader: `
+    uniform float time, seed, magnitude, lacunarity, gain, intensity;
+    uniform mat4 invModelMatrix;
+    uniform vec3 scale;
+    uniform vec4 noiseScale;
+    uniform sampler2D fireTex;
+    varying vec3 vWorldPos;
+
+    vec3 mod289(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
+    vec4 mod289(vec4 x){return x-floor(x*(1.0/289.0))*289.0;}
+    vec4 permute(vec4 x){return mod289(((x*34.0)+1.0)*x);}
+    vec4 taylorInvSqrt(vec4 r){return 1.79284291400159-0.85373472095314*r;}
+
+    float snoise(vec3 v){
+      const vec2 C=vec2(1.0/6.0,1.0/3.0);const vec4 D=vec4(0.0,0.5,1.0,2.0);
+      vec3 i=floor(v+dot(v,C.yyy));vec3 x0=v-i+dot(i,C.xxx);
+      vec3 g=step(x0.yzx,x0.xyz);vec3 l=1.0-g;
+      vec3 i1=min(g.xyz,l.zxy);vec3 i2=max(g.xyz,l.zxy);
+      vec3 x1=x0-i1+C.xxx;vec3 x2=x0-i2+C.yyy;vec3 x3=x0-D.yyy;
+      i=mod289(i);
+      vec4 p=permute(permute(permute(i.z+vec4(0.0,i1.z,i2.z,1.0))+i.y+vec4(0.0,i1.y,i2.y,1.0))+i.x+vec4(0.0,i1.x,i2.x,1.0));
+      float n_=0.142857142857;vec3 ns=n_*D.wyz-D.xzx;
+      vec4 j=p-49.0*floor(p*ns.z*ns.z);vec4 x_=floor(j*ns.z);vec4 y_=floor(j-7.0*x_);
+      vec4 x=x_*ns.x+ns.yyyy;vec4 y=y_*ns.x+ns.yyyy;vec4 h=1.0-abs(x)-abs(y);
+      vec4 b0=vec4(x.xy,y.xy);vec4 b1=vec4(x.zw,y.zw);
+      vec4 s0=floor(b0)*2.0+1.0;vec4 s1=floor(b1)*2.0+1.0;vec4 sh=-step(h,vec4(0.0));
+      vec4 a0=b0.xzyw+s0.xzyw*sh.xxyy;vec4 a1=b1.xzyw+s1.xzyw*sh.zzww;
+      vec3 p0=vec3(a0.xy,h.x);vec3 p1=vec3(a0.zw,h.y);vec3 p2=vec3(a1.xy,h.z);vec3 p3=vec3(a1.zw,h.w);
+      vec4 norm=taylorInvSqrt(vec4(dot(p0,p0),dot(p1,p1),dot(p2,p2),dot(p3,p3)));
+      p0*=norm.x;p1*=norm.y;p2*=norm.z;p3*=norm.w;
+      vec4 m=max(0.6-vec4(dot(x0,x0),dot(x1,x1),dot(x2,x2),dot(x3,x3)),0.0);m=m*m;
+      return 42.0*dot(m*m,vec4(dot(p0,x0),dot(p1,x1),dot(p2,x2),dot(p3,x3)));
+    }
+
+    float turbulence(vec3 p){
+      float sum=0.0,freq=1.0,amp=1.0;
+      for(int i=0;i<OCTAVES;i++){sum+=abs(snoise(p*freq))*amp;freq*=lacunarity;amp*=gain;}
+      return sum;
+    }
+
+    vec4 samplerFire(vec3 p,vec4 sc){
+      vec2 st=vec2(sqrt(dot(p.xz,p.xz)),p.y);
+      if(st.x<=0.0||st.x>=1.0||st.y<=0.0||st.y>=1.0)return vec4(0.0);
+      p.y-=(seed+time)*sc.w;p*=sc.xyz;
+      st.y+=sqrt(st.y)*magnitude*turbulence(p);
+      if(st.y<=0.0||st.y>=1.0)return vec4(0.0);
+      return texture2D(fireTex,st);
+    }
+
+    vec3 localize(vec3 p){return(invModelMatrix*vec4(p,1.0)).xyz;}
+
+    void main(){
+      vec3 rayPos=vWorldPos;vec3 rayDir=normalize(rayPos-cameraPosition);
+      float rayLen=0.0288*length(scale.xyz);
+      vec4 col=vec4(0.0);
+      for(int i=0;i<ITERATIONS;i++){
+        rayPos+=rayDir*rayLen;vec3 lp=localize(rayPos);
+        lp.y+=0.5;lp.xz*=2.0;col+=samplerFire(lp,noiseScale);
+      }
+      // fi = 火焰密度采样值 (0.0=无火, 1.0=最浓)
+      float fi=col.r;
+
+      // ========== 🎨 火焰颜色 COLOR ==========
+      // 三个基础颜色，格式 vec3(红, 绿, 蓝)，每个分量 0.0~1.0
+      vec3 deepBlue=vec3(0.043,0.384,0.714);   // 深蓝 #0B62B6 — 火焰最浓密处(核心)
+      vec3 cyan=vec3(0.447,0.792,0.996);        // 青蓝 #72CAFE — 火焰中等密度处
+      vec3 iceWhite=vec3(0.604,0.882,1.0);      // 冰白 #9AE1FF — 火焰最稀薄的边缘
+
+      // fi*1.0 = 渐变拉伸系数 (改大→整体偏亮偏白, 改小→整体偏暗偏蓝)
+      float t=clamp(fi*1.0,0.0,1.0);
+
+      // 渐变分段: t 从 0→1 依次经过 deepBlue → cyan → iceWhite
+      // 分界点决定每个颜色占多少比例:
+      vec3 fireCol;
+      if(t<0.85){
+        // t=0~0.85: 深蓝到青蓝的过渡 (0.85=深蓝占比, 改大→深蓝区域更大)
+        fireCol=mix(deepBlue,cyan,t/0.85);
+      } else if(t<0.98){
+        // t=0.85~0.98: 青蓝到冰白的过渡 (0.95=白色起始点, 改大→白色更少)
+        fireCol=mix(cyan,iceWhite,(t-0.85)/0.23);
+      } else {
+        // t=0.98~1.0: 纯冰白 (只有最亮的 5% 是白色)
+        fireCol=iceWhite;
+      }
+
+      // 最终颜色 = 火焰色 × 亮度 × 强度
+      // 0.9=暗部最低亮度, 1.0=亮部额外增益 (改大→更亮)
+      col.rgb=fireCol*(0.9+fi*1.0)*intensity;
+
+      // ========== 🔍 火焰透明度 OPACITY ==========
+      // alphaBase = 基础透明度，跟密度成正比
+      float alphaBase=fi;
+
+      // alphaMul = 每个颜色段的不透明度乘数
+      // 值越接近1.0 = 越不透明(越实), 越接近0.0 = 越透明(越虚)
+      float alphaMul;
+      if(t<0.72){
+        alphaMul=mix(0.85,0.96,t/0.72);        // 深蓝核心: 85%→96% 不透明 (很实)
+      } else if(t<0.95){
+        alphaMul=mix(0.95,0.99,(t-0.72)/0.23); // 青蓝中间: 95%→99% 不透明 (很实)
+      } else {
+        alphaMul=0.99;                           // 冰白边缘: 99% 不透明
+      }
+
+      // 最终透明度 = 密度×增益 × 段位乘数 × 火焰强度
+      // 5.0=透明度增益 (改大→整体更不透明, 改小→整体更透明)
+      col.a=clamp(alphaBase*5.0,0.0,1.0)*alphaMul*intensity;
+      // ========== 🎨 颜色/透明度结束 ==========
+      gl_FragColor=col;
+    }
+  `
+};
+
+// ============================================================
+//  IceFire Mesh
+// ============================================================
+class IceFire extends THREE.Mesh {
+  constructor(fireTex) {
+    const geo = new THREE.BoxGeometry(1,1,1);
+    const mat = new THREE.ShaderMaterial({
+      defines: { ITERATIONS: '25', OCTAVES: '4' },
+      uniforms: {
+        fireTex:{value:fireTex}, time:{value:0}, seed:{value:Math.random()*19.19},
+        invModelMatrix:{value:new THREE.Matrix4()}, scale:{value:new THREE.Vector3(1,1,1)},
+        noiseScale:{value:new THREE.Vector4(1.5,2.0,1.5,0.4)},
+        magnitude:{value:1.5}, lacunarity:{value:2.2}, gain:{value:0.45}, intensity:{value:0}
+      },
+      vertexShader: IceFireShader.vertexShader,
+      fragmentShader: IceFireShader.fragmentShader,
+      transparent:true, depthWrite:false, depthTest:false,
+      side:THREE.DoubleSide, blending:THREE.AdditiveBlending
+    });
+    super(geo, mat);
+  }
+  update(t){ if(t!==undefined)this.material.uniforms.time.value=t; this.updateMatrixWorld(); this.material.uniforms.invModelMatrix.value.copy(this.matrixWorld).invert(); this.material.uniforms.scale.value.copy(this.scale); }
+  get intensity(){return this.material.uniforms.intensity.value;} set intensity(v){this.material.uniforms.intensity.value=v;}
+}
+
+// ============================================================
+//  Three.js Scene
+// ============================================================
+const scene = new THREE.Scene();
+const threeCamera = new THREE.PerspectiveCamera(75, W/H, 0.1, 1000);
+threeCamera.position.z = 5;
+
+const renderer = new THREE.WebGLRenderer({ antialias:true, alpha:true });
+renderer.setSize(W, H);
+renderer.setClearColor(0x000000, 0);
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+threeDiv.appendChild(renderer.domElement);
+
+const fire = new IceFire(generateFireTexture(128));
+fire.visible = false;
+scene.add(fire);
+
+// ========== ✨ 冰焰粒子系统 PARTICLE SYSTEM ==========
+// 粒子从火焰中心向上、向外扩散，模拟冰炎的碎冰飞散效果
+// 颜色: #CEEBFD (淡冰蓝)
+
+const PARTICLE_COUNT = 500;       // 粒子总数 (改大→粒子更多更密)
+const PARTICLE_LIFE_MIN = 0.5;    // 粒子最短寿命(秒) (改大→粒子存在更久)
+const PARTICLE_LIFE_MAX = 3.0;    // 粒子最长寿命(秒)
+const PARTICLE_SPEED_UP = 0.6;    // 向上速度 (改大→粒子飞得更高)
+const PARTICLE_SPEED_OUT = 0.8;   // 向外扩散速度 (改大→扩散更广)
+const PARTICLE_SIZE_MIN = 0.05;   // 粒子最小尺寸
+const PARTICLE_SIZE_MAX = 0.15;   // 粒子最大尺寸 (改大→粒子更大)
+const PARTICLE_FADE_START = 0.5;  // 粒子开始淡出的生命比例 (0.5=在50%寿命后开始淡出)
+
+// 粒子几何体: 用 BufferGeometry 存储所有粒子的位置和属性
+const pGeo = new THREE.BufferGeometry();
+const pPositions = new Float32Array(PARTICLE_COUNT * 3);  // xyz 坐标
+const pSizes = new Float32Array(PARTICLE_COUNT);           // 每个粒子的大小
+const pAlphas = new Float32Array(PARTICLE_COUNT);          // 每个粒子的透明度
+pGeo.setAttribute('position', new THREE.BufferAttribute(pPositions, 3));
+pGeo.setAttribute('size', new THREE.BufferAttribute(pSizes, 1));
+pGeo.setAttribute('alpha', new THREE.BufferAttribute(pAlphas, 1));
+
+// 粒子着色器: 圆形光点 + 自定义大小和透明度
+const pMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,   // 叠加混合 → 粒子重叠处更亮
+  vertexShader: `
+    attribute float size;
+    attribute float alpha;
+    varying float vAlpha;
+    void main(){
+      vAlpha = alpha;
+      vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+      // size 乘以屏幕像素比，保证不同设备大小一致
+      gl_PointSize = size * (300.0 / -mvPos.z);
+      gl_Position = projectionMatrix * mvPos;
+    }
+  `,
+  fragmentShader: `
+    varying float vAlpha;
+    void main(){
+      // 把方形点变成圆形: 距离中心超过0.5的像素丢弃
+      float d = length(gl_PointCoord - vec2(0.5));
+      if(d > 0.5) discard;
+      // 边缘柔和过渡
+      float soft = 1.0 - smoothstep(0.25, 0.5, d);
+      // 粒子颜色: #CEEBFD (淡冰蓝)
+      vec3 col = vec3(0.808, 0.922, 0.992);   // ← 改这里换粒子颜色
+      gl_FragColor = vec4(col, soft * vAlpha);
+    }
+  `
+});
+
+const particles = new THREE.Points(pGeo, pMat);
+particles.visible = false;
+scene.add(particles);
+
+// 每个粒子的运动状态
+const pState = [];
+for(let i = 0; i < PARTICLE_COUNT; i++){
+  pState.push({
+    alive: false,         // 是否存活
+    life: 0,              // 当前已存活时间
+    maxLife: 1,            // 最大寿命
+    vx: 0, vy: 0, vz: 0, // 速度分量
+    baseSize: 0.04        // 基础大小
+  });
+}
+
+// spawnParticle: 在火焰中心附近生成一个新粒子
+function spawnParticle(cx, cy, cz, intensity){
+  // 找一个已死亡的粒子槽位
+  for(let i = 0; i < PARTICLE_COUNT; i++){
+    if(pState[i].alive) continue;
+    const s = pState[i];
+    s.alive = true;
+    s.life = 0;
+    s.maxLife = PARTICLE_LIFE_MIN + Math.random() * (PARTICLE_LIFE_MAX - PARTICLE_LIFE_MIN);
+
+    // 初始位置: 火焰中心附近随机偏移
+    const ox = (Math.random() - 0.5) * 0.3 * intensity;  // 水平随机偏移
+    const oy = (Math.random() - 0.3) * 0.2 * intensity;  // 垂直随机偏移(略偏上)
+    const oz = (Math.random() - 0.5) * 0.15;              // 深度随机偏移
+    pPositions[i*3]   = cx + ox;
+    pPositions[i*3+1] = cy + oy;
+    pPositions[i*3+2] = cz + oz;
+
+    // 速度: 向上为主 + 向外扩散
+    const angle = Math.random() * Math.PI * 2;            // 随机水平方向
+    s.vx = Math.cos(angle) * PARTICLE_SPEED_OUT * (0.5 + Math.random());
+    s.vy = PARTICLE_SPEED_UP * (0.6 + Math.random() * 0.6);  // 向上
+    s.vz = Math.sin(angle) * PARTICLE_SPEED_OUT * 0.3;
+
+    s.baseSize = PARTICLE_SIZE_MIN + Math.random() * (PARTICLE_SIZE_MAX - PARTICLE_SIZE_MIN);
+    return;
+  }
+}
+
+// updateParticles: 每帧更新所有粒子的位置、大小、透明度
+function updateParticles(dt, fireX, fireY, fireZ, intensity){
+  // 根据火焰强度决定每帧发射多少粒子
+  // intensity=1时约每帧发射2~3个，intensity=0时不发射
+  const spawnRate = intensity * 80;  // 每秒发射数量 (改大→粒子更密)
+  const spawnCount = spawnRate * dt;
+  // 用小数概率控制: 比如spawnCount=0.7，则70%概率发射1个
+  for(let i = 0; i < Math.floor(spawnCount); i++) spawnParticle(fireX, fireY, fireZ, intensity);
+  if(Math.random() < (spawnCount % 1)) spawnParticle(fireX, fireY, fireZ, intensity);
+
+  let anyAlive = false;
+  for(let i = 0; i < PARTICLE_COUNT; i++){
+    const s = pState[i];
+    if(!s.alive){
+      pAlphas[i] = 0;
+      pSizes[i] = 0;
+      continue;
+    }
+    anyAlive = true;
+    s.life += dt;
+    if(s.life >= s.maxLife){
+      s.alive = false; pAlphas[i] = 0; pSizes[i] = 0; continue;
+    }
+
+    // 生命比例 0→1
+    const lifeRatio = s.life / s.maxLife;
+
+    // 更新位置: 速度随时间略减(模拟空气阻力)
+    const drag = 1.0 - lifeRatio * 0.3;   // 0.3=阻力系数 (改大→粒子减速更快)
+    pPositions[i*3]   += s.vx * drag * dt;
+    pPositions[i*3+1] += s.vy * drag * dt;
+    pPositions[i*3+2] += s.vz * drag * dt;
+
+    // 透明度: 前30%渐入，之后渐出
+    let alpha;
+    if(lifeRatio < PARTICLE_FADE_START){
+      alpha = lifeRatio / PARTICLE_FADE_START;            // 渐入
+    } else {
+      alpha = 1.0 - (lifeRatio - PARTICLE_FADE_START) / (1.0 - PARTICLE_FADE_START); // 渐出
+    }
+    pAlphas[i] = alpha * alpha * intensity;  // alpha² 让淡出更自然
+
+    // 大小: 随生命缩小 (模拟粒子消散)
+    pSizes[i] = s.baseSize * (1.0 - lifeRatio * 0.5);    // 0.5=缩小幅度
+  }
+
+  pGeo.attributes.position.needsUpdate = true;
+  pGeo.attributes.size.needsUpdate = true;
+  pGeo.attributes.alpha.needsUpdate = true;
+
+  particles.visible = anyAlive || intensity > 0.01;
+}
+// ========== ✨ 粒子系统结束 ==========
+
+let visibleWidth=1, visibleHeight=1;
+function updateVisibleSize(){
+  const d=threeCamera.position.z, vFov=THREE.MathUtils.degToRad(threeCamera.fov);
+  visibleHeight=2*Math.tan(vFov/2)*d; visibleWidth=visibleHeight*threeCamera.aspect;
+}
+updateVisibleSize();
+window.addEventListener('resize', updateSize);
+
+// ============================================================
+//  Thresholds
+// ============================================================
+const OPEN_THRESHOLD = 0.3;   // hand open enough → flame on
+const CLOSE_THRESHOLD = 0.2;  // hand closed enough → flame off
+
+// ============================================================
+//  Main Loop — simple: fingers spread = flame, fist/gone = no flame
+// ============================================================
+function render(timestamp){
+  requestAnimationFrame(render);
+  const dt=lastTime?Math.min((timestamp-lastTime)/1000, 0.05):0.016;
+  lastTime=timestamp;
+
+  // Target intensity: continuous mapping from hand openness
+  let targetIntensity = 0;
+  let targetScaleMul = 0;
+  if(handDetected && handOpenness > CLOSE_THRESHOLD){
+    // Map openness to intensity with a curve for snappy response
+    const t = Math.max(0, (handOpenness - CLOSE_THRESHOLD) / (1.0 - CLOSE_THRESHOLD));
+    targetIntensity = Math.pow(t, 0.6);
+    targetScaleMul = Math.pow(t, 0.5);
+  }
+  // hand off screen or fist → targetIntensity stays 0
+
+  // Smooth intensity: fast ignite (~0.3s), moderate extinguish (~0.4s)
+  const lerpSpd = targetIntensity > smoothIntensity ? 10.0 : 6.0;
+  smoothIntensity += (targetIntensity - smoothIntensity) * (1 - Math.exp(-lerpSpd * dt));
+
+  // ========== 📍 火焰位置 POSITION ==========
+  if(handDetected){
+    const abovePx = 180;       // 火焰在手掌上方多少像素 (改大→火焰离手更远)
+    const tgtX = palmScreenX;
+    const tgtY = palmScreenY - abovePx;
+    const worldX = ((tgtX/W)-0.5)*visibleWidth;
+    const worldY = -((tgtY/H)-0.5)*visibleHeight;
+    const posSmooth = 5;      // 位置平滑系数 (改大→跟手更快, 改小→更丝滑)
+    smoothX += (worldX - smoothX) * (1 - Math.exp(-posSmooth * dt));
+    smoothY += (worldY - smoothY) * (1 - Math.exp(-posSmooth * dt));
+  }
+  // ========== 📍 位置部分结束 ==========
+
+  // ========== 📐 火焰大小 SIZE ==========
+  const palmWorld = (palmRadiusPx / H) * visibleHeight * 0.5;
+  const baseScale = Math.max(0.9, Math.min(palmWorld, 1.5)); // 0.9=最小, 1.5=最大
+  const tgtScale = baseScale * targetScaleMul;
+  const scaleSmooth = 4;     // 大小变化平滑系数 (改大→变化更快)
+  smoothScale += (tgtScale - smoothScale) * (1 - Math.exp(-scaleSmooth * dt));
+
+  // Update fire
+  const show = smoothIntensity > 0.01;
+  fire.visible = show;
+  if(show){
+    fire.position.set(smoothX, smoothY, 0);
+    const scaleX = 1.5;      // 火焰宽度倍数 (改大→更宽)
+    const scaleY = 4.0;      // 火焰高度倍数 (改大→更高)
+    const scaleZ = 1.8;      // 火焰深度倍数 (改大→更厚)
+    fire.scale.set(smoothScale * scaleX, smoothScale * scaleY, smoothScale * scaleZ);
+    fire.intensity = smoothIntensity;
+  // ========== 📐 大小部分结束 ==========
+    fire.update(timestamp / 1000);
+  }
+
+  // ========== ✨ 更新粒子 ==========
+  // smoothY = 火焰中心Y坐标
+  // smoothScale * scaleY = 火焰总高度, 所以底部 = 中心 - 高度的一半
+  // 这里 -smoothScale * 1.5 让粒子从火焰底部附近发射
+  // 改 1.5 → 2.0 更靠底部, → 0.0 就是火焰中心, → -1.0 就是火焰顶部
+  const particleSpawnY = smoothY - smoothScale * 1.5;
+  updateParticles(dt, smoothX, particleSpawnY, 0, smoothIntensity);
+  // ========== ✨ 粒子更新结束 ==========
+
+  renderer.render(scene, threeCamera);
+}
+requestAnimationFrame(render);
+
+</script>
+</body>
+</html>
